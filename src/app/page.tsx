@@ -29,11 +29,13 @@ const NATURE_TAGS = [
 ];
 
 const PROVIDERS = [
-  { id: 'wave', name: 'Wave', sub: 'Mobile Money', icon: '/icons/wave.jpg' },
-  { id: 'orange', name: 'Orange Money', sub: 'Mobile Money', icon: '/icons/orange.jpg' },
-  { id: 'mtn', name: 'MTN MoMo', sub: 'Mobile Money', icon: '/icons/mtn.jpg' },
-  { id: 'moov', name: 'Moov Money', sub: 'Mobile Money', icon: '/icons/moov.jpg' },
+  { id: 'wave_ci', name: 'Wave', sub: 'Mobile Money CI', icon: '/icons/wave.jpg' },
+  { id: 'orange_ci', name: 'Orange Money', sub: 'OTP #144*82# requis', icon: '/icons/orange.jpg' },
+  { id: 'mtn_ci', name: 'MTN MoMo', sub: 'Mobile Money CI', icon: '/icons/mtn.jpg' },
+  { id: 'moov_ci', name: 'Moov Money', sub: 'Mobile Money CI', icon: '/icons/moov.jpg' },
 ];
+
+type PaymentFlowState = 'IDLE' | 'SUBMITTING' | 'WAITING_PHONE';
 
 export default function FondationAnNoorPage() {
   const [view, setView] = useState<'campaign' | 'donate'>('campaign');
@@ -42,6 +44,8 @@ export default function FondationAnNoorPage() {
 
   const [donations, setDonations] = useState<Donation[]>([]);
   const [loading, setLoading] = useState(false);
+  const [paymentFlowState, setPaymentFlowState] = useState<PaymentFlowState>('IDLE');
+  const [pendingTxId, setPendingTxId] = useState<string | null>(null);
   const [successBanner, setSuccessBanner] = useState<string | null>(null);
 
   // États formulaire Financier (saisie libre)
@@ -50,7 +54,8 @@ export default function FondationAnNoorPage() {
   const [donorName, setDonorName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
-  const [provider, setProvider] = useState('wave');
+  const [otp, setOtp] = useState('');
+  const [provider, setProvider] = useState('wave_ci');
   const [message, setMessage] = useState('');
 
   // États formulaire Don en Nature
@@ -86,6 +91,54 @@ export default function FondationAnNoorPage() {
     };
   }, []);
 
+  // Polling lorsque Softpay pousse directement sur le téléphone (sans payment_url)
+  useEffect(() => {
+    if (paymentFlowState !== 'WAITING_PHONE' || !pendingTxId) return;
+
+    let attempts = 0;
+    const maxAttempts = 40; // ~2 minutes (40 x 3s)
+
+    const interval = setInterval(async () => {
+      attempts += 1;
+      try {
+        const res = await fetch(
+          `/api/donate/status?transaction_id=${encodeURIComponent(pendingTxId)}`,
+          { cache: 'no-store' }
+        );
+        if (!res.ok) return;
+
+        const data = await res.json();
+        if (data.status === 'COMPLETED') {
+          clearInterval(interval);
+          setPaymentFlowState('IDLE');
+          setPendingTxId(null);
+          setOtp('');
+          await fetchDonations();
+          setSuccessBanner(
+            'BarakAllahu fikoum ! Votre paiement Mobile Money a bien été confirmé.'
+          );
+          setView('campaign');
+        } else if (data.status === 'FAILED') {
+          clearInterval(interval);
+          setPaymentFlowState('IDLE');
+          setPendingTxId(null);
+          alert('Le paiement a été refusé ou annulé sur votre téléphone.');
+        } else if (attempts >= maxAttempts) {
+          clearInterval(interval);
+          setPaymentFlowState('IDLE');
+          setPendingTxId(null);
+          alert(
+            'Délai de confirmation dépassé. Si vous avez validé sur votre téléphone, la liste sera mise à jour automatiquement.'
+          );
+        }
+      } catch {
+        // Ignorer une erreur réseau ponctuelle pendant le polling
+      }
+    }, 3000);
+
+    return () => clearInterval(interval);
+  }, [paymentFlowState, pendingTxId]);
+
   async function fetchDonations() {
     if (!process.env.NEXT_PUBLIC_SUPABASE_URL) return;
     const { data, error } = await supabase
@@ -115,19 +168,29 @@ export default function FondationAnNoorPage() {
     );
   };
 
-  // Soumission Don Financier
+  // Soumission Don Financier (Softpay)
   const handleFinancialSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (numericAmount < 100) {
-      alert('Veuillez saisir un montant valide (minimum 100 FCFA).');
+    if (numericAmount < 200) {
+      alert('Veuillez saisir un montant valide (minimum 200 FCFA).');
       return;
     }
     if (!isAnonymous && !donorName.trim()) {
       alert('Veuillez renseigner votre nom ou cocher la contribution anonyme.');
       return;
     }
+    if (!phone.trim()) {
+      alert('Veuillez saisir votre numéro Mobile Money.');
+      return;
+    }
+    if (provider === 'orange_ci' && !otp.trim()) {
+      alert('Composez #144*82# sur votre téléphone et saisissez le code OTP reçu.');
+      return;
+    }
 
     setLoading(true);
+    setPaymentFlowState('SUBMITTING');
+
     try {
       const res = await fetch('/api/donate/financial', {
         method: 'POST',
@@ -137,20 +200,32 @@ export default function FondationAnNoorPage() {
           donorName: isAnonymous ? 'Anonyme' : donorName.trim(),
           isAnonymous,
           email,
-          phone,
+          phone: phone.trim(),
           provider,
+          otp: provider === 'orange_ci' ? otp.trim() : undefined,
           message,
         }),
       });
 
       const data = await res.json();
+
+      if (!res.ok) {
+        alert(data.error || 'Erreur lors de l’initialisation du paiement.');
+        setPaymentFlowState('IDLE');
+        return;
+      }
+
       if (data.payment_url) {
         window.location.href = data.payment_url;
-      } else {
-        alert(data.error || 'Erreur lors de l’initialisation du paiement.');
+        return;
       }
+
+      // Push direct sur le téléphone du donateur -> attente confirmation
+      setPendingTxId(data.transaction_id || null);
+      setPaymentFlowState('WAITING_PHONE');
     } catch {
       alert('Impossible de contacter le serveur de paiement.');
+      setPaymentFlowState('IDLE');
     } finally {
       setLoading(false);
     }
@@ -215,7 +290,11 @@ export default function FondationAnNoorPage() {
         <div className="max-w-lg mx-auto flex items-center justify-between">
           {view === 'donate' ? (
             <button
-              onClick={() => setView('campaign')}
+              onClick={() => {
+                setPaymentFlowState('IDLE');
+                setPendingTxId(null);
+                setView('campaign');
+              }}
               className="flex items-center gap-2 text-sm font-medium text-amber-300 hover:text-amber-200"
             >
               <ArrowLeft className="w-4 h-4" />
@@ -228,11 +307,11 @@ export default function FondationAnNoorPage() {
             </div>
           )}
           <a
-            href="tel:+2250769896503"
+            href="tel:+2250759306264"
             className="text-xs bg-white/10 hover:bg-white/20 px-2.5 py-1 rounded-full flex items-center gap-1.5"
           >
             <Phone className="w-3 h-3 text-[#D99B26]" />
-            <span>07 69 89 65 03</span>
+            <span>07 59 30 62 64</span>
           </a>
         </div>
       </header>
@@ -379,7 +458,7 @@ export default function FondationAnNoorPage() {
             {/* Contacts directs */}
             <div className="bg-white rounded-2xl p-4 border border-slate-200/80 flex items-center justify-between text-xs text-slate-600">
               <span>Infoline & Dépôts directs :</span>
-              <div className="font-bold text-[#0B1D3A]">07 69 89 65 03 · 07 02 77 32 44</div>
+              <div className="font-bold text-[#0B1D3A]">07 59 30 62 64 · 07 02 77 32 44</div>
             </div>
 
             {/* Liste des contributeurs */}
@@ -501,160 +580,210 @@ export default function FondationAnNoorPage() {
             </div>
 
             {donationTab === 'financial' ? (
-              <form onSubmit={handleFinancialSubmit} className="space-y-4">
-                {/* Montant libre + raccourcis */}
-                <div className="bg-white rounded-3xl p-5 border border-slate-200/80 space-y-4">
-                  <label className="block text-sm font-bold text-slate-800">
-                    Montant de la contribution *
-                  </label>
-                  <div className="relative">
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      pattern="[0-9]*"
-                      required
-                      placeholder="Saisissez votre montant"
-                      value={amountInput}
-                      onChange={(e) => {
-                        const onlyDigits = e.target.value.replace(/\D/g, '');
-                        setAmountInput(onlyDigits);
-                      }}
-                      className="w-full text-2xl font-extrabold text-[#0B1D3A] border border-slate-300 rounded-2xl px-4 py-3.5 pr-16 focus:outline-none focus:border-[#0B1D3A]"
-                    />
-                    <span className="absolute right-4 top-1/2 -translate-y-1/2 text-sm font-bold text-slate-400">
-                      FCFA
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-3 gap-2">
-                    {QUICK_AMOUNTS.map((val) => (
-                      <button
-                        type="button"
-                        key={val}
-                        onClick={() => setAmountInput(String(val))}
-                        className={`py-2 rounded-xl text-sm font-semibold border transition ${
-                          numericAmount === val
-                            ? 'bg-[#0B1D3A] text-white border-[#0B1D3A]'
-                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-                        }`}
-                      >
-                        {val.toLocaleString('fr-FR')}
-                      </button>
-                    ))}
-                  </div>
-
-                  <label className="flex items-center gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={isAnonymous}
-                      onChange={(e) => setIsAnonymous(e.target.checked)}
-                      className="w-4 h-4 accent-[#0B1D3A]"
-                    />
-                    <span className="text-xs text-slate-700">
-                      Contribuer de façon anonyme (votre nom ne sera pas affiché)
-                    </span>
-                  </label>
-
-                  {!isAnonymous && (
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">
-                        Nom complet *
-                      </label>
-                      <input
-                        type="text"
-                        required={!isAnonymous}
-                        placeholder="Votre nom"
-                        value={donorName}
-                        onChange={(e) => setDonorName(e.target.value)}
-                        className="w-full border border-slate-300 rounded-xl px-3.5 py-2.5 text-sm"
-                      />
-                    </div>
+              paymentFlowState === 'WAITING_PHONE' ? (
+                <div className="bg-white rounded-3xl p-6 border border-amber-200 shadow-sm text-center space-y-3">
+                  <div className="mx-auto h-12 w-12 animate-spin rounded-full border-4 border-[#D99B26] border-t-transparent" />
+                  <h2 className="text-lg font-extrabold text-[#0B1D3A]">
+                    Validez le paiement sur votre téléphone
+                  </h2>
+                  <p className="text-xs text-slate-600">
+                    Une demande de{' '}
+                    <span className="font-bold text-[#0B1D3A]">
+                      {numericAmount.toLocaleString('fr-FR')} FCFA
+                    </span>{' '}
+                    a été envoyée au <span className="font-semibold">{phone}</span>.
+                  </p>
+                  {pendingTxId && (
+                    <p className="text-[11px] text-slate-400">Référence : {pendingTxId}</p>
                   )}
-
-                  <div className="grid grid-cols-1 gap-3">
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">
-                        Téléphone (optionnel)
-                      </label>
-                      <input
-                        type="tel"
-                        placeholder="+225 07 XX XX XX XX"
-                        value={phone}
-                        onChange={(e) => setPhone(e.target.value)}
-                        className="w-full border border-slate-300 rounded-xl px-3.5 py-2.5 text-sm"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">
-                        Email (optionnel)
-                      </label>
-                      <input
-                        type="email"
-                        placeholder="email@exemple.com"
-                        value={email}
-                        onChange={(e) => setEmail(e.target.value)}
-                        className="w-full border border-slate-300 rounded-xl px-3.5 py-2.5 text-sm"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                {/* Paiement sécurisé Mobile Money uniquement */}
-                <div className="bg-white rounded-3xl p-5 border border-slate-200/80 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-sm font-bold text-slate-800">Paiement sécurisé</span>
-                    <ShieldCheck className="w-4 h-4 text-emerald-600" />
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2.5">
-                    {PROVIDERS.map((p) => (
-                      <button
-                        type="button"
-                        key={p.id}
-                        onClick={() => setProvider(p.id)}
-                        className={`p-3.5 rounded-2xl border text-left transition flex flex-col items-center justify-center gap-1.5 ${
-                          provider === p.id
-                            ? 'border-[#0B1D3A] bg-[#0B1D3A]/5 ring-2 ring-[#0B1D3A]/20'
-                            : 'border-slate-200 hover:bg-slate-50'
-                        }`}
-                      >
-                        <div className="w-12 h-12 rounded-xl overflow-hidden flex items-center justify-center bg-white border border-slate-100 shadow-xs">
-                          <img
-                            src={p.icon}
-                            alt={p.name}
-                            className="w-full h-full object-cover"
-                          />
-                        </div>
-                        <div className="text-xs font-bold text-slate-900 mt-0.5">{p.name}</div>
-                        <div className="text-[10px] text-slate-400">{p.sub}</div>
-                      </button>
-                    ))}
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1 mt-2">
-                      Message de soutien (optionnel)
-                    </label>
-                    <textarea
-                      rows={2}
-                      placeholder="Un mot d'encouragement ou une invocation..."
-                      value={message}
-                      onChange={(e) => setMessage(e.target.value)}
-                      className="w-full border border-slate-300 rounded-xl px-3.5 py-2 text-sm"
-                    />
-                  </div>
-
                   <button
-                    type="submit"
-                    disabled={loading}
-                    className="w-full py-3.5 rounded-2xl bg-[#0B1D3A] hover:bg-[#132C54] disabled:opacity-50 text-white font-bold text-base shadow-md transition"
+                    type="button"
+                    onClick={() => {
+                      setPaymentFlowState('IDLE');
+                      setPendingTxId(null);
+                    }}
+                    className="mt-2 text-xs font-semibold text-slate-600 underline hover:text-[#0B1D3A]"
                   >
-                    {loading
-                      ? 'Redirection vers le paiement...'
-                      : `Contribuer ${numericAmount.toLocaleString('fr-FR')} FCFA`}
+                    Annuler ou modifier le numéro
                   </button>
                 </div>
-              </form>
+              ) : (
+                <form onSubmit={handleFinancialSubmit} className="space-y-4">
+                  {/* Montant libre + raccourcis */}
+                  <div className="bg-white rounded-3xl p-5 border border-slate-200/80 space-y-4">
+                    <label className="block text-sm font-bold text-slate-800">
+                      Montant de la contribution * (min. 200 FCFA)
+                    </label>
+                    <div className="relative">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        pattern="[0-9]*"
+                        required
+                        placeholder="Saisissez votre montant"
+                        value={amountInput}
+                        onChange={(e) => {
+                          const onlyDigits = e.target.value.replace(/\D/g, '');
+                          setAmountInput(onlyDigits);
+                        }}
+                        className="w-full text-2xl font-extrabold text-[#0B1D3A] border border-slate-300 rounded-2xl px-4 py-3.5 pr-16 focus:outline-none focus:border-[#0B1D3A]"
+                      />
+                      <span className="absolute right-4 top-1/2 -translate-y-1/2 text-sm font-bold text-slate-400">
+                        FCFA
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2">
+                      {QUICK_AMOUNTS.map((val) => (
+                        <button
+                          type="button"
+                          key={val}
+                          onClick={() => setAmountInput(String(val))}
+                          className={`py-2 rounded-xl text-sm font-semibold border transition ${
+                            numericAmount === val
+                              ? 'bg-[#0B1D3A] text-white border-[#0B1D3A]'
+                              : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                          }`}
+                        >
+                          {val.toLocaleString('fr-FR')}
+                        </button>
+                      ))}
+                    </div>
+
+                    <label className="flex items-center gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={isAnonymous}
+                        onChange={(e) => setIsAnonymous(e.target.checked)}
+                        className="w-4 h-4 accent-[#0B1D3A]"
+                      />
+                      <span className="text-xs text-slate-700">
+                        Contribuer de façon anonyme (votre nom ne sera pas affiché)
+                      </span>
+                    </label>
+
+                    {!isAnonymous && (
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Nom complet *
+                        </label>
+                        <input
+                          type="text"
+                          required={!isAnonymous}
+                          placeholder="Votre nom"
+                          value={donorName}
+                          onChange={(e) => setDonorName(e.target.value)}
+                          className="w-full border border-slate-300 rounded-xl px-3.5 py-2.5 text-sm"
+                        />
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Numéro Mobile Money *
+                        </label>
+                        <input
+                          type="tel"
+                          required
+                          placeholder="+225 07 XX XX XX XX"
+                          value={phone}
+                          onChange={(e) => setPhone(e.target.value)}
+                          className="w-full border border-slate-300 rounded-xl px-3.5 py-2.5 text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Email (optionnel)
+                        </label>
+                        <input
+                          type="email"
+                          placeholder="email@exemple.com"
+                          value={email}
+                          onChange={(e) => setEmail(e.target.value)}
+                          className="w-full border border-slate-300 rounded-xl px-3.5 py-2.5 text-sm"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Paiement sécurisé Mobile Money uniquement */}
+                  <div className="bg-white rounded-3xl p-5 border border-slate-200/80 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm font-bold text-slate-800">Paiement sécurisé</span>
+                      <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2.5">
+                      {PROVIDERS.map((p) => (
+                        <button
+                          type="button"
+                          key={p.id}
+                          onClick={() => setProvider(p.id)}
+                          className={`p-3.5 rounded-2xl border text-left transition flex flex-col items-center justify-center gap-1.5 ${
+                            provider === p.id
+                              ? 'border-[#0B1D3A] bg-[#0B1D3A]/5 ring-2 ring-[#0B1D3A]/20'
+                              : 'border-slate-200 hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="w-12 h-12 rounded-xl overflow-hidden flex items-center justify-center bg-white border border-slate-100 shadow-xs">
+                            <img
+                              src={p.icon}
+                              alt={p.name}
+                              className="w-full h-full object-cover"
+                            />
+                          </div>
+                          <div className="text-xs font-bold text-slate-900 mt-0.5">{p.name}</div>
+                          <div className="text-[10px] text-slate-400">{p.sub}</div>
+                        </button>
+                      ))}
+                    </div>
+
+                    {provider === 'orange_ci' && (
+                      <div className="rounded-2xl border border-amber-200 bg-amber-50 p-3.5 space-y-1.5">
+                        <label className="block text-xs font-bold text-[#0B1D3A]">
+                          Code OTP Orange Money *
+                        </label>
+                        <p className="text-[11px] text-slate-700">
+                          Composez <span className="font-bold">#144*82#</span> sur votre téléphone
+                          Orange puis saisissez le code reçu.
+                        </p>
+                        <input
+                          type="text"
+                          required
+                          placeholder="Ex: 4829"
+                          value={otp}
+                          onChange={(e) => setOtp(e.target.value)}
+                          className="w-full bg-white border border-amber-300 rounded-xl px-3.5 py-2 text-sm"
+                        />
+                      </div>
+                    )}
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1 mt-2">
+                        Message de soutien (optionnel)
+                      </label>
+                      <textarea
+                        rows={2}
+                        placeholder="Un mot d'encouragement ou une invocation..."
+                        value={message}
+                        onChange={(e) => setMessage(e.target.value)}
+                        className="w-full border border-slate-300 rounded-xl px-3.5 py-2 text-sm"
+                      />
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={loading}
+                      className="w-full py-3.5 rounded-2xl bg-[#0B1D3A] hover:bg-[#132C54] disabled:opacity-50 text-white font-bold text-base shadow-md transition"
+                    >
+                      {loading
+                        ? 'Traitement en cours...'
+                        : `Contribuer ${numericAmount.toLocaleString('fr-FR')} FCFA`}
+                    </button>
+                  </div>
+                </form>
+              )
             ) : (
               /* FORMULAIRE DON EN NATURE */
               <form onSubmit={handleNatureSubmit} className="bg-white rounded-3xl p-5 border border-slate-200/80 space-y-4">

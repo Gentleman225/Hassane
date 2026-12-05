@@ -2,120 +2,93 @@ import { NextResponse } from 'next/server';
 import { createHmac, timingSafeEqual } from 'crypto';
 import { getSupabaseAdmin } from '@/lib/supabase';
 
-const MAX_TIMESTAMP_DRIFT_SECONDS = 300;
+function verifySignature(rawBody: string, signatureHeader: string | null, secret: string): boolean {
+  if (!signatureHeader) return false;
+  const cleanedSig = signatureHeader.replace(/^sha256=/i, '').trim();
+  const expected = createHmac('sha256', secret).update(rawBody).digest('hex');
 
-function isTimestampValid(timestampHeader: string | null): boolean {
-  if (!timestampHeader) return false;
-  const ts = Number(timestampHeader);
-  if (!Number.isFinite(ts)) return false;
-  const nowSeconds = Math.floor(Date.now() / 1000);
-  return Math.abs(nowSeconds - ts) <= MAX_TIMESTAMP_DRIFT_SECONDS;
-}
-
-function isSignatureValid(
-  rawBody: string,
-  timestampHeader: string | null,
-  signatureHeader: string | null,
-  secret: string
-): boolean {
-  if (!timestampHeader || !signatureHeader) return false;
-  const signedPayload = `${timestampHeader}.${rawBody}`;
-  const expectedHex = createHmac('sha256', secret)
-    .update(signedPayload, 'utf8')
-    .digest('hex');
-
-  const expectedBuf = Buffer.from(expectedHex, 'utf8');
-  const providedBuf = Buffer.from(signatureHeader.trim().toLowerCase(), 'utf8');
-
-  if (expectedBuf.length !== providedBuf.length) return false;
-  return timingSafeEqual(expectedBuf, providedBuf);
-}
-
-export async function GET() {
-  return NextResponse.json(
-    { ok: true, service: 'fondation-annoor-webhook' },
-    { status: 200 }
-  );
-}
-
-export async function HEAD() {
-  return new NextResponse(null, { status: 200 });
+  try {
+    const a = Buffer.from(cleanedSig, 'hex');
+    const b = Buffer.from(expected, 'hex');
+    if (a.length !== b.length) return false;
+    return timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
 }
 
 export async function POST(req: Request) {
   try {
     const rawBody = await req.text();
-    const signature = req.headers.get('x-webhook-signature');
-    const timestamp = req.headers.get('x-webhook-timestamp');
     const webhookSecret = process.env.SASPAY_WEBHOOK_SECRET?.trim();
 
-    // Répond 200 aux sondes de vérification d'URL sans en-têtes de signature
-    if (!signature && !timestamp) {
-      return NextResponse.json({ ok: true, probe: true }, { status: 200 });
+    if (webhookSecret) {
+      const sig =
+        req.headers.get('x-saspay-signature') ||
+        req.headers.get('x-webhook-signature') ||
+        req.headers.get('signature');
+
+      if (sig && !verifySignature(rawBody, sig, webhookSecret)) {
+        return NextResponse.json({ error: 'Signature invalide.' }, { status: 401 });
+      }
     }
 
-    if (!webhookSecret) {
-      return NextResponse.json(
-        { error: 'Webhook secret non configuré.' },
-        { status: 500 }
-      );
+    const payload = JSON.parse(rawBody);
+    const eventType = String(payload?.event || payload?.type || '').toLowerCase();
+    const data = payload?.data ?? payload;
+
+    const saspayId = data?.id ? String(data.id) : null;
+    const internalTxId = data?.metadata?.transaction_id
+      ? String(data.metadata.transaction_id)
+      : null;
+    const rawStatus = String(data?.status || '').toUpperCase();
+
+    let nextStatus: 'COMPLETED' | 'FAILED' | null = null;
+
+    if (
+      eventType.includes('succeed') ||
+      eventType.includes('complet') ||
+      eventType.includes('paid') ||
+      rawStatus === 'SUCCESS' ||
+      rawStatus === 'SUCCEEDED' ||
+      rawStatus === 'COMPLETED'
+    ) {
+      nextStatus = 'COMPLETED';
+    } else if (
+      eventType.includes('fail') ||
+      eventType.includes('cancel') ||
+      eventType.includes('expir') ||
+      rawStatus === 'FAILED' ||
+      rawStatus === 'CANCELLED' ||
+      rawStatus === 'EXPIRED'
+    ) {
+      nextStatus = 'FAILED';
     }
 
-    if (!isTimestampValid(timestamp)) {
-      return NextResponse.json(
-        { error: 'Horodatage webhook invalide ou expiré.' },
-        { status: 401 }
-      );
-    }
-
-    if (!isSignatureValid(rawBody, timestamp, signature, webhookSecret)) {
-      return NextResponse.json(
-        { error: 'Signature webhook invalide.' },
-        { status: 401 }
-      );
-    }
-
-    const payload = rawBody ? JSON.parse(rawBody) : {};
-    const eventName: string = payload?.event || req.headers.get('x-webhook-event') || '';
-    const data = payload?.data ?? {};
-
-    if (eventName === 'webhook.test') {
-      return NextResponse.json({ received: true, event: 'webhook.test' }, { status: 200 });
-    }
-
-    const transactionId: string | undefined =
-      data?.metadata?.transaction_id || data?.reference || data?.merchant_reference;
-    const saspayRef: string | undefined = data?.id || data?.payment_id || data?.session_id;
-
-    if (!transactionId && !saspayRef) {
-      return NextResponse.json({ received: true, ignored: 'missing_reference' }, { status: 200 });
+    if (!nextStatus) {
+      return NextResponse.json({ received: true, ignored: true });
     }
 
     const supabase = getSupabaseAdmin();
 
-    if (eventName === 'transaction.success') {
-      const query = supabase.from('donations').update({ status: 'COMPLETED' });
-      const { error } = transactionId
-        ? await query.eq('transaction_id', transactionId).neq('status', 'COMPLETED')
-        : await query.eq('saspay_reference', String(saspayRef)).neq('status', 'COMPLETED');
-
-      if (error) {
-        return NextResponse.json({ error: error.message }, { status: 500 });
-      }
-    } else if (eventName === 'transaction.failed' || eventName === 'transaction.cancelled') {
-      const query = supabase.from('donations').update({ status: 'FAILED' });
-      const { error } = transactionId
-        ? await query.eq('transaction_id', transactionId).neq('status', 'COMPLETED')
-        : await query.eq('saspay_reference', String(saspayRef)).neq('status', 'COMPLETED');
-
-      if (error) {
-        return NextResponse.json({ error: error.message }, { status: 500 });
-      }
+    if (internalTxId) {
+      await supabase
+        .from('donations')
+        .update({
+          status: nextStatus,
+          ...(saspayId ? { saspay_reference: saspayId } : {}),
+        })
+        .eq('transaction_id', internalTxId);
+    } else if (saspayId) {
+      await supabase
+        .from('donations')
+        .update({ status: nextStatus })
+        .eq('saspay_reference', saspayId);
     }
 
-    return NextResponse.json({ received: true, event: eventName }, { status: 200 });
+    return NextResponse.json({ received: true, status: nextStatus });
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : 'Erreur traitement webhook.';
-    return NextResponse.json({ error: msg }, { status: 400 });
+    console.error('Erreur webhook SasPay:', err);
+    return NextResponse.json({ error: 'Webhook invalide.' }, { status: 400 });
   }
 }
