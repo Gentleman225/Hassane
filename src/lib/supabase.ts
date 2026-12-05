@@ -18,7 +18,7 @@ export interface Donation {
   created_at: string;
 }
 
-const FALLBACK_SUPABASE_URL = 'https://rwnghbugujxdibfsgdv.supabase.co';
+const FALLBACK_SUPABASE_URL = 'https://rwnghbugujxjdibfsgdv.supabase.co';
 const FALLBACK_SUPABASE_ANON_KEY = 'sb_publishable_V0jt5alKzvE2Kn5KqD-RMg_VErRgUph';
 
 export function resolveSupabaseUrl(): string {
