@@ -74,19 +74,12 @@ export async function POST(req: Request) {
       });
     }
 
-    const appUrl = (
-      process.env.APP_URL ||
-      process.env.NEXT_PUBLIC_APP_URL ||
-      'https://fondation-annoor.vercel.app'
-    ).replace(/\/+$/, '');
-
     const checkoutPayload: Record<string, unknown> = {
       amount: intAmount,
       currency: 'XOF',
       description: `Don Fondation An-Noor (${transactionId})`,
       customer_email: email?.trim() || 'donateur@fondation-annoor.org',
       customer_name: resolvedDonorName,
-      return_url: `${appUrl}/`,
       metadata: {
         transaction_id: transactionId,
         provider: String(provider || 'mobile_money'),
@@ -128,11 +121,14 @@ export async function POST(req: Request) {
         parsedObj?.detail ||
         `Erreur SasPay (${saspayRes.status})`;
 
-      console.error('SasPay checkout error:', {
-        status: saspayRes.status,
-        checkoutPayload,
-        saspayJson,
-      });
+      console.error(
+        'SasPay checkout error:',
+        JSON.stringify({
+          status: saspayRes.status,
+          checkoutPayload,
+          saspayJson,
+        })
+      );
 
       await supabase
         .from('donations')
