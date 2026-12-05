@@ -15,7 +15,6 @@ function normalizePhone(rawPhone: unknown): string | undefined {
   if (cleaned.startsWith('225') && cleaned.length >= 11) {
     return `+${cleaned}`;
   }
-  // Format local CI (ex: 07XXXXXXXX ou 05XXXXXXXX ou 01XXXXXXXX) -> +225...
   if (cleaned.length === 10 && cleaned.startsWith('0')) {
     return `+225${cleaned}`;
   }
@@ -87,7 +86,7 @@ export async function POST(req: Request) {
       description: `Don Fondation An-Noor (${transactionId})`,
       customer_email: email?.trim() || 'donateur@fondation-annoor.org',
       customer_name: resolvedDonorName,
-      return_url: `${appUrl}/?status=success&ref=${encodeURIComponent(transactionId)}`,
+      return_url: `${appUrl}/`,
       metadata: {
         transaction_id: transactionId,
         provider: String(provider || 'mobile_money'),
