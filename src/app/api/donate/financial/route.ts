@@ -4,6 +4,24 @@ import { getSupabaseAdmin } from '@/lib/supabase';
 
 const SASPAY_BASE_URL = 'https://api.saspay.me/api/v1';
 
+function normalizePhone(rawPhone: unknown): string | undefined {
+  if (typeof rawPhone !== 'string') return undefined;
+  const cleaned = rawPhone.replace(/[^\d+]/g, '').trim();
+  if (!cleaned) return undefined;
+
+  if (cleaned.startsWith('+')) {
+    return cleaned;
+  }
+  if (cleaned.startsWith('225') && cleaned.length >= 11) {
+    return `+${cleaned}`;
+  }
+  // Format local CI (ex: 07XXXXXXXX ou 05XXXXXXXX ou 01XXXXXXXX) -> +225...
+  if (cleaned.length === 10 && cleaned.startsWith('0')) {
+    return `+225${cleaned}`;
+  }
+  return cleaned;
+}
+
 export async function POST(req: Request) {
   try {
     const body = await req.json();
@@ -17,7 +35,7 @@ export async function POST(req: Request) {
       );
     }
 
-    const formattedAmount = numericAmount.toFixed(2);
+    const intAmount = Math.round(numericAmount);
     const supabase = getSupabaseAdmin();
     const transactionId = `ANNOOR-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
     const idempotencyKey = randomUUID();
@@ -25,6 +43,7 @@ export async function POST(req: Request) {
     const saspayApiKey = process.env.SASPAY_API_KEY?.trim();
     const hasSasPay = Boolean(saspayApiKey);
     const resolvedDonorName = isAnonymous ? 'Anonyme' : donorName?.trim() || 'Donateur';
+    const normalizedPhone = normalizePhone(phone);
 
     const { error: dbError } = await supabase.from('donations').insert([
       {
@@ -33,8 +52,8 @@ export async function POST(req: Request) {
         donor_name: resolvedDonorName,
         is_anonymous: Boolean(isAnonymous),
         email: email?.trim() || null,
-        phone: phone?.trim() || null,
-        amount: numericAmount,
+        phone: normalizedPhone || phone?.trim() || null,
+        amount: intAmount,
         provider: provider || 'wave',
         message: message?.trim() || null,
         status: hasSasPay ? 'PENDING' : 'COMPLETED',
@@ -63,7 +82,7 @@ export async function POST(req: Request) {
     ).replace(/\/+$/, '');
 
     const checkoutPayload: Record<string, unknown> = {
-      amount: formattedAmount,
+      amount: intAmount,
       currency: 'XOF',
       description: `Don Fondation An-Noor (${transactionId})`,
       customer_email: email?.trim() || 'donateur@fondation-annoor.org',
@@ -71,13 +90,13 @@ export async function POST(req: Request) {
       return_url: `${appUrl}/?status=success&ref=${encodeURIComponent(transactionId)}`,
       metadata: {
         transaction_id: transactionId,
-        provider: provider || 'mobile_money',
+        provider: String(provider || 'mobile_money'),
         is_anonymous: Boolean(isAnonymous),
       },
     };
 
-    if (phone?.trim()) {
-      checkoutPayload.customer_phone = phone.trim();
+    if (normalizedPhone) {
+      checkoutPayload.customer_phone = normalizedPhone;
     }
 
     const saspayRes = await fetch(`${SASPAY_BASE_URL}/checkout-sessions/`, {
@@ -90,14 +109,31 @@ export async function POST(req: Request) {
       body: JSON.stringify(checkoutPayload),
     });
 
-    const saspayJson = await saspayRes.json().catch(() => null);
+    const rawText = await saspayRes.text();
+    let saspayJson: unknown = null;
+    try {
+      saspayJson = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      saspayJson = { raw: rawText };
+    }
 
     if (!saspayRes.ok) {
+      const parsedObj =
+        typeof saspayJson === 'object' && saspayJson !== null
+          ? (saspayJson as Record<string, any>)
+          : null;
+
       const apiMessage =
-        saspayJson?.error?.message ||
-        saspayJson?.message ||
-        saspayJson?.detail ||
+        parsedObj?.error?.message ||
+        parsedObj?.message ||
+        parsedObj?.detail ||
         `Erreur SasPay (${saspayRes.status})`;
+
+      console.error('SasPay checkout error:', {
+        status: saspayRes.status,
+        checkoutPayload,
+        saspayJson,
+      });
 
       await supabase
         .from('donations')
@@ -109,18 +145,23 @@ export async function POST(req: Request) {
           error: apiMessage,
           code: saspayRes.status,
           saspay_error: saspayJson,
+          sent_payload: checkoutPayload,
         },
         { status: saspayRes.status >= 400 && saspayRes.status < 600 ? saspayRes.status : 502 }
       );
     }
 
-    const sessionData = saspayJson?.data ?? saspayJson;
+    const rootObj =
+      typeof saspayJson === 'object' && saspayJson !== null
+        ? (saspayJson as Record<string, any>)
+        : {};
+    const sessionData = rootObj?.data ?? rootObj;
     const checkoutUrl: string | undefined = sessionData?.checkout_url;
     const saspaySessionId: string | undefined = sessionData?.id;
 
     if (!checkoutUrl) {
       return NextResponse.json(
-        { error: 'SasPay n’a pas renvoyé de checkout_url.' },
+        { error: 'SasPay n’a pas renvoyé de checkout_url.', saspay_response: saspayJson },
         { status: 502 }
       );
     }
