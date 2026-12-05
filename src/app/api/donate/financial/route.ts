@@ -96,6 +96,7 @@ export async function POST(req: Request) {
       const apiMessage =
         saspayJson?.error?.message ||
         saspayJson?.message ||
+        saspayJson?.detail ||
         `Erreur SasPay (${saspayRes.status})`;
 
       await supabase
@@ -104,7 +105,11 @@ export async function POST(req: Request) {
         .eq('transaction_id', transactionId);
 
       return NextResponse.json(
-        { error: apiMessage, code: saspayRes.status },
+        {
+          error: apiMessage,
+          code: saspayRes.status,
+          saspay_error: saspayJson,
+        },
         { status: saspayRes.status >= 400 && saspayRes.status < 600 ? saspayRes.status : 502 }
       );
     }
