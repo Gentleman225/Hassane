@@ -21,7 +21,7 @@ export interface Donation {
 const FALLBACK_SUPABASE_URL = 'https://rwnghbugujxdibfsgdv.supabase.co';
 const FALLBACK_SUPABASE_ANON_KEY = 'sb_publishable_V0jt5alKzvE2Kn5KqD-RMg_VErRgUph';
 
-function resolveSupabaseUrl(): string {
+export function resolveSupabaseUrl(): string {
   const raw = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
   if (raw && /^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(raw)) {
     return raw;
@@ -29,9 +29,17 @@ function resolveSupabaseUrl(): string {
   return FALLBACK_SUPABASE_URL;
 }
 
-function resolveSupabaseAnonKey(): string {
+export function resolveSupabaseAnonKey(): string {
   const raw = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim();
   return raw || FALLBACK_SUPABASE_ANON_KEY;
 }
 
 export const supabase = createClient(resolveSupabaseUrl(), resolveSupabaseAnonKey());
+
+export function getSupabaseAdmin() {
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  return createClient(
+    resolveSupabaseUrl(),
+    serviceRoleKey || resolveSupabaseAnonKey()
+  );
+}
