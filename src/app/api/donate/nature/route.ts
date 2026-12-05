@@ -40,7 +40,7 @@ export async function POST(req: Request) {
       nature_details: natureDetails || '',
       logistics_mode: logisticsMode || 'dropoff',
       message: message || '',
-      status: 'PENDING', // L'admin valide dès réception physique du don
+      status: 'PENDING',
     });
 
     if (error) {

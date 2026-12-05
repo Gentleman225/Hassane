@@ -27,7 +27,6 @@ export async function POST(req: Request) {
     const transactionId = `ANNOOR-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
     const displayName = isAnonymous ? 'Anonyme' : donorName;
 
-    // 1. Créer la transaction en attente (PENDING) dans Supabase
     const { error: dbError } = await supabaseAdmin.from('donations').insert({
       transaction_id: transactionId,
       type: 'financial',
@@ -45,7 +44,6 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: dbError.message }, { status: 500 });
     }
 
-    // Mode test local si les clés CinetPay ne sont pas encore configurées
     if (!process.env.CINETPAY_API_KEY || !process.env.CINETPAY_SITE_ID) {
       await supabaseAdmin
         .from('donations')
@@ -57,7 +55,6 @@ export async function POST(req: Request) {
       });
     }
 
-    // 2. Appel réel à CinetPay v2 (Mobile Money : Wave, Orange, MTN, Moov)
     const cinetpayRes = await fetch('https://api-checkout.cinetpay.com/v2/payment', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

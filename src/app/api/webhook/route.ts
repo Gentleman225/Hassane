@@ -24,7 +24,6 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: 'Transaction manquante' }, { status: 400 });
     }
 
-    // Vérification officielle du statut auprès de CinetPay
     const checkRes = await fetch('https://api-checkout.cinetpay.com/v2/payment/check', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
